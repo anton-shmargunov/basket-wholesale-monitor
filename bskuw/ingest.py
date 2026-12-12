@@ -144,8 +144,8 @@ def load_quant(path):
         db.execute("DELETE FROM saleable")
         db.execute(
             """
-            INSERT INTO saleable (tire_id, sku, majority, location)
-            SELECT tire_id, sku, majority, location
+            INSERT INTO saleable (tire_id, sku, majority, location, sale_number)
+            SELECT tire_id, sku, majority, location, sale_number
             FROM saleable_stage
             """
         )
@@ -343,7 +343,8 @@ def _saleable_stage_from_quant():
             id AS tire_id,
             sku,
             majority,
-            location
+            location,
+            sale_number
         FROM quant_raw
         WHERE sku IS NOT NULL
           AND id IS NOT NULL

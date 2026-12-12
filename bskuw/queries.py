@@ -21,6 +21,14 @@ GRADE_HELP = (
     "A grade still counts when that grade has no stock."
 )
 
+SALE_ORDER_TOTAL = "Total"
+SALE_ORDER_HELP = (
+    "Total includes every sales order number, including tires with none. "
+    "A number keeps only tires with that sales order number. "
+    '"" keeps tires whose sales order number is empty. '
+    "Stock on Saleable uses the same choice."
+)
+
 WHOLESALE_GROUPS = (
     "SKU",
     "Size",
@@ -171,12 +179,16 @@ def _stored_grade_clause(grade, column):
     return "{column} = '{value}'".format(column=column, value=value)
 
 
-def _saleable_grades_cte():
+def _saleable_grades_cte(sale_number=None):
     """Count saleable tires once for each SKU and grade.
 
     One tire is one quant ID whose location contains Saleable. Majority maps
     to grade A or B. A tire whose Majority is neither stays on a blank grade.
+    Total keeps every sales order number. Any other choice keeps only tires
+    with that number, including the empty number.
     """
+    predicate = _sale_order_predicate(sale_number, "sale_number")
+    where = "WHERE {predicate}".format(predicate=predicate) if predicate else ""
     return """
         saleable_grades AS (
             SELECT
@@ -184,12 +196,13 @@ def _saleable_grades_cte():
                 coalesce({grade_expr}, '') AS grade,
                 count(*) AS tires
             FROM saleable
+            {where}
             GROUP BY 1, 2
         )
-    """.format(grade_expr=_sale_grade_expr("majority"))
+    """.format(grade_expr=_sale_grade_expr("majority"), where=where)
 
 
-def _graded_ctes(member_where, date_where, grade):
+def _graded_ctes(member_where, date_where, grade, sale_number=None):
     """Stock rows by tracking grade, plus sales of a grade that has no stock.
 
     present is every tracking grade in the selected baskets. sold is wholesale
@@ -307,7 +320,7 @@ def _graded_ctes(member_where, date_where, grade):
         )
     """.format(
         sold_sql=_sold_sql(date_where, grade),
-        saleable_cte=_saleable_grades_cte(),
+        saleable_cte=_saleable_grades_cte(sale_number),
         member_where=member_where,
         stored_grade=_stored_grade_clause(grade, "p.grade"),
         extra_grade=_stored_grade_clause(grade, "e.grade"),
@@ -362,7 +375,7 @@ def _saleable_basket_sql(year_week, baskets, params):
     return clause
 
 
-def saleable_summary(pairs, year_week=None, baskets=None):
+def saleable_summary(pairs, year_week=None, baskets=None, sale_number=None):
     """Saleable tires of the chosen SKU and grade pairs, beside tracking stock.
 
     Each pair is one SKU and one grade. Tracking stock is the weekly average
@@ -387,6 +400,7 @@ def saleable_summary(pairs, year_week=None, baskets=None):
             JOIN {chosen_sql}
               ON trim(s.sku) = chosen.sku
              AND coalesce({grade_expr}, '') = chosen.grade
+            {order_and}
             GROUP BY 1, 2
         ),
         track AS (
@@ -419,12 +433,13 @@ def saleable_summary(pairs, year_week=None, baskets=None):
             chosen_sql=chosen_sql,
             chosen_sql_track=chosen_sql_track,
             basket_sql=basket_sql,
+            order_and=_sale_order_and(sale_number, "s.sale_number"),
         ),
         params,
     )
 
 
-def saleable_tire_count(pairs):
+def saleable_tire_count(pairs, sale_number=None):
     """How many saleable tires belong to these SKU and grade pairs."""
     chosen = _clean_pairs(pairs)
     if not chosen:
@@ -438,9 +453,11 @@ def saleable_tire_count(pairs):
         JOIN {chosen_sql}
           ON trim(s.sku) = chosen.sku
          AND coalesce({grade_expr}, '') = chosen.grade
+        {order_and}
         """.format(
             chosen_sql=_chosen_pairs_sql(chosen, params),
             grade_expr=grade_expr,
+            order_and=_sale_order_and(sale_number, "s.sale_number"),
         ),
         params,
     )
@@ -449,7 +466,7 @@ def saleable_tire_count(pairs):
     return row[0]
 
 
-def saleable_tires(pairs, limit=None):
+def saleable_tires(pairs, limit=None, sale_number=None):
     """One row per saleable tire: ID, SKU, name, grade, Majority, location."""
     chosen = _clean_pairs(pairs)
     if not chosen:
@@ -477,6 +494,7 @@ def saleable_tires(pairs, limit=None):
         JOIN {chosen_sql}
           ON trim(s.sku) = chosen.sku
          AND coalesce({grade_expr}, '') = chosen.grade
+         {order_and}
         LEFT JOIN sku_dim d ON d.sku = trim(s.sku)
         ORDER BY
             trim(s.sku),
@@ -487,6 +505,7 @@ def saleable_tires(pairs, limit=None):
         """.format(
             grade_expr=grade_expr,
             chosen_sql=chosen_sql,
+            order_and=_sale_order_and(sale_number, "s.sale_number"),
             limit_sql=limit_sql,
         ),
         params,
@@ -609,6 +628,33 @@ def list_treads():
     return [row[0] for row in rows]
 
 
+def list_sale_numbers():
+    """Sales order numbers on the loaded wholesale rows. A blank is the empty number."""
+    rows = db.fetchall(
+        """
+        SELECT DISTINCT coalesce(nullif(trim(sale_number), ''), '') AS sale_number
+        FROM wholesale
+        ORDER BY sale_number
+        """
+    )[1]
+    values = [row[0] for row in rows]
+    if "" not in values:
+        values.insert(0, "")
+    return values
+
+
+def sale_order_options():
+    """Total first, then the empty number, then each stored number."""
+    numbers = [value for value in list_sale_numbers() if value != ""]
+    return (SALE_ORDER_TOTAL, "") + tuple(numbers)
+
+
+def format_sale_order(value):
+    if value == "":
+        return '""'
+    return value
+
+
 def basket_summary(
     year_week,
     baskets,
@@ -628,15 +674,16 @@ def basket_summary(
     outside_only=False,
     grade=None,
     treads=None,
+    sale_number=None,
 ):
     if outside_only:
         return _outside_only_summary(
-            year_week, baskets, product_bs, sku, size, section, aspect, rim, brand, name, start, end, wholesale_min, wholesale_max, grade, treads
+            year_week, baskets, product_bs, sku, size, section, aspect, rim, brand, name, start, end, wholesale_min, wholesale_max, grade, treads, sale_number
         )
     where, filter_params = _tracking_filters(
         year_week, baskets, product_bs, sku, size, section, aspect, rim, brand, name, grade=None, treads=treads
     )
-    date_sql, date_params = _sale_date_sql(start, end, column="sale_date")
+    date_sql, date_params = _sold_filters(start, end, sale_number)
     bound_sql, bound_params = _count_bounds(wholesale_min, wholesale_max, "sold")
     outside_sql, outside_params = _outside_union(
         include_outside,
@@ -698,7 +745,7 @@ def basket_summary(
             count(*) FILTER (WHERE dim_sku IS NULL) AS unmatched_rows
         FROM rows
         """.format(
-            graded_ctes=_graded_ctes(where, date_sql, grade),
+            graded_ctes=_graded_ctes(where, date_sql, grade, sale_number),
             bounds=bound_sql,
             outside_sql=outside_sql,
         ),
@@ -726,6 +773,7 @@ def basket_rows(
     outside_only=False,
     grade=None,
     treads=None,
+    sale_number=None,
 ):
     if outside_only:
         return _outside_only_rows(
@@ -746,11 +794,12 @@ def basket_rows(
             limit,
             grade,
             treads,
+            sale_number,
         )
     where, filter_params = _tracking_filters(
         year_week, baskets, product_bs, sku, size, section, aspect, rim, brand, name, grade=None, treads=treads
     )
-    date_sql, date_params = _sale_date_sql(start, end, column="sale_date")
+    date_sql, date_params = _sold_filters(start, end, sale_number)
     bound_sql, bound_params = _count_bounds(wholesale_min, wholesale_max, "sold")
     outside_sql, outside_params = _outside_union(
         include_outside,
@@ -831,7 +880,7 @@ def basket_rows(
             "Grade"
         {limit_sql}
         """.format(
-            graded_ctes=_graded_ctes(where, date_sql, grade),
+            graded_ctes=_graded_ctes(where, date_sql, grade, sale_number),
             bounds=bound_sql,
             outside_sql=outside_sql,
             limit_sql=limit_sql,
@@ -860,6 +909,7 @@ def basket_grouped(
     outside_only=False,
     grade=None,
     treads=None,
+    sale_number=None,
 ):
     """Stock and wholesale for one grouping.
 
@@ -892,6 +942,7 @@ def basket_grouped(
         outside_only,
         grade,
         treads,
+        sale_number,
     )
     if group_by == "Basket":
         body = """
@@ -976,9 +1027,9 @@ def wholesale_unparsed_dates():
     return db.fetch_one("SELECT count(*) FROM wholesale WHERE sale_date IS NULL")[0]
 
 
-def wholesale_count(year_week, baskets, sku, size, section, aspect, rim, brand, name, start, end, grade=None, treads=None):
+def wholesale_count(year_week, baskets, sku, size, section, aspect, rim, brand, name, start, end, grade=None, treads=None, sale_number=None):
     """Count sold wholesale tires once, even when a SKU sits in several baskets."""
-    where, params = _wholesale_where(year_week, baskets, sku, size, section, aspect, rim, brand, name, start, end, grade, treads)
+    where, params = _wholesale_where(year_week, baskets, sku, size, section, aspect, rim, brand, name, start, end, grade, treads, sale_number)
     return db.fetch_one(
         """
         SELECT count(*)
@@ -990,7 +1041,7 @@ def wholesale_count(year_week, baskets, sku, size, section, aspect, rim, brand, 
     )[0]
 
 
-def wholesale_summary(year_week, baskets, sku, size, section, aspect, rim, brand, name, group_by, start, end, grade=None, treads=None):
+def wholesale_summary(year_week, baskets, sku, size, section, aspect, rim, brand, name, group_by, start, end, grade=None, treads=None, sale_number=None):
     """Count sold wholesale tires.
 
     Grouping by basket counts a tire in every selected basket that contains its
@@ -1002,7 +1053,9 @@ def wholesale_summary(year_week, baskets, sku, size, section, aspect, rim, brand
 
     if group_by == "Basket":
         sku_where, sku_params = _sku_membership_filters(year_week, baskets, sku, size, section, aspect, rim, brand, name, grade, treads)
-        date_sql, date_params = _sale_date_sql(start, end)
+        date_sql, date_params = _sold_filters(
+            start, end, sale_number, date_column="w.sale_date", number_column="w.sale_number"
+        )
         return db.fetch_dicts(
             """
             WITH members AS (
@@ -1040,7 +1093,7 @@ def wholesale_summary(year_week, baskets, sku, size, section, aspect, rim, brand
         brand="d.brand",
         name="d.name",
     )
-    where, params = _wholesale_where(year_week, baskets, sku, size, section, aspect, rim, brand, name, start, end, grade, treads)
+    where, params = _wholesale_where(year_week, baskets, sku, size, section, aspect, rim, brand, name, start, end, grade, treads, sale_number)
     return db.fetch_dicts(
         """
         SELECT
@@ -1081,15 +1134,16 @@ def _filtered_members_sql(
     outside_only=False,
     grade=None,
     treads=None,
+    sale_number=None,
 ):
     if outside_only:
         return _outside_only_members_sql(
-            year_week, baskets, product_bs, sku, size, section, aspect, rim, brand, name, start, end, wholesale_min, wholesale_max, grade, treads
+            year_week, baskets, product_bs, sku, size, section, aspect, rim, brand, name, start, end, wholesale_min, wholesale_max, grade, treads, sale_number
         )
     where, filter_params = _tracking_filters(
         year_week, baskets, product_bs, sku, size, section, aspect, rim, brand, name, grade=None, treads=treads
     )
-    date_sql, date_params = _sale_date_sql(start, end, column="sale_date")
+    date_sql, date_params = _sold_filters(start, end, sale_number)
     bound_sql, bound_params = _count_bounds(wholesale_min, wholesale_max, "g.sold")
     outside_sql, outside_params = _outside_union(
         include_outside,
@@ -1147,7 +1201,7 @@ def _filtered_members_sql(
             {outside_sql}
         )
     """.format(
-        graded_ctes=_graded_ctes(where, date_sql, grade),
+        graded_ctes=_graded_ctes(where, date_sql, grade, sale_number),
         bounds=bound_sql,
         outside_sql=outside_sql,
     )
@@ -1168,11 +1222,11 @@ def _empty_basket_summary():
 
 
 def _outside_only_summary(
-    year_week, baskets, product_bs, sku, size, section, aspect, rim, brand, name, start, end, wholesale_min, wholesale_max, grade=None, treads=None
+    year_week, baskets, product_bs, sku, size, section, aspect, rim, brand, name, start, end, wholesale_min, wholesale_max, grade=None, treads=None, sale_number=None
 ):
     if product_bs:
         return _empty_basket_summary()
-    date_sql, date_params = _sale_date_sql(start, end, column="sale_date")
+    date_sql, date_params = _sold_filters(start, end, sale_number)
     outside_select, outside_params = _outside_skus_sql(
         year_week, baskets, sku, size, section, aspect, rim, brand, name, wholesale_min, wholesale_max, treads
     )
@@ -1209,11 +1263,11 @@ def _outside_only_summary(
 
 
 def _outside_only_rows(
-    year_week, baskets, product_bs, sku, size, section, aspect, rim, brand, name, start, end, wholesale_min, wholesale_max, limit, grade=None, treads=None
+    year_week, baskets, product_bs, sku, size, section, aspect, rim, brand, name, start, end, wholesale_min, wholesale_max, limit, grade=None, treads=None, sale_number=None
 ):
     if product_bs:
         return []
-    date_sql, date_params = _sale_date_sql(start, end, column="sale_date")
+    date_sql, date_params = _sold_filters(start, end, sale_number)
     outside_select, outside_params = _outside_skus_sql(
         year_week, baskets, sku, size, section, aspect, rim, brand, name, wholesale_min, wholesale_max, treads
     )
@@ -1253,7 +1307,7 @@ def _outside_only_rows(
         {limit_sql}
         """.format(
             sold_sql=_sold_sql(date_sql, grade),
-            saleable_cte=_saleable_grades_cte(),
+            saleable_cte=_saleable_grades_cte(sale_number),
             outside_select=outside_select,
             limit_sql=limit_sql,
         ),
@@ -1262,7 +1316,7 @@ def _outside_only_rows(
 
 
 def _outside_only_members_sql(
-    year_week, baskets, product_bs, sku, size, section, aspect, rim, brand, name, start, end, wholesale_min, wholesale_max, grade=None, treads=None
+    year_week, baskets, product_bs, sku, size, section, aspect, rim, brand, name, start, end, wholesale_min, wholesale_max, grade=None, treads=None, sale_number=None
 ):
     if product_bs:
         return (
@@ -1286,7 +1340,7 @@ def _outside_only_members_sql(
             """,
             [],
         )
-    date_sql, date_params = _sale_date_sql(start, end, column="sale_date")
+    date_sql, date_params = _sold_filters(start, end, sale_number)
     outside_select, outside_params = _outside_skus_sql(
         year_week, baskets, sku, size, section, aspect, rim, brand, name, wholesale_min, wholesale_max, treads
     )
@@ -1316,7 +1370,7 @@ def _outside_only_members_sql(
         )
     """.format(
         sold_sql=_sold_sql(date_sql, grade),
-        saleable_cte=_saleable_grades_cte(),
+        saleable_cte=_saleable_grades_cte(sale_number),
         outside_select=outside_select,
     )
     return sql, list(date_params) + list(outside_params)
@@ -1503,10 +1557,12 @@ def _count_bounds(minimum, maximum, column):
     return (" AND ".join(clauses) if clauses else "TRUE"), params
 
 
-def _wholesale_where(year_week, baskets, sku, size, section, aspect, rim, brand, name, start, end, grade=None, treads=None):
+def _wholesale_where(year_week, baskets, sku, size, section, aspect, rim, brand, name, start, end, grade=None, treads=None, sale_number=None):
     clauses = []
     params = []
-    date_sql, date_params = _sale_date_sql(start, end)
+    date_sql, date_params = _sold_filters(
+        start, end, sale_number, date_column="w.sale_date", number_column="w.sale_number"
+    )
     if date_sql:
         clauses.append(date_sql)
         params.extend(date_params)
@@ -1533,6 +1589,40 @@ def _wholesale_where(year_week, baskets, sku, size, section, aspect, rim, brand,
         clauses.append(text_sql)
         params.extend(text_params)
     return " AND ".join(clauses) if clauses else "TRUE", params
+
+
+def _sale_order_predicate(sale_number, column="sale_number"):
+    """Match one sales order number. Total returns no condition."""
+    if sale_number is None or sale_number == SALE_ORDER_TOTAL:
+        return ""
+    if sale_number == "":
+        return "nullif(trim({column}), '') IS NULL".format(column=column)
+    value = str(sale_number).replace("'", "''")
+    return "trim({column}) = '{value}'".format(column=column, value=value)
+
+
+def _sale_order_and(sale_number, column):
+    predicate = _sale_order_predicate(sale_number, column)
+    if not predicate:
+        return ""
+    return "AND {predicate}".format(predicate=predicate)
+
+
+def _sale_order_sql(sale_number, column="sale_number"):
+    """Limit wholesale rows to one sales order number. Total keeps every row."""
+    if sale_number is None or sale_number == SALE_ORDER_TOTAL:
+        return "", []
+    if sale_number == "":
+        return "nullif(trim({column}), '') IS NULL".format(column=column), []
+    return "{column} = ?".format(column=column), [sale_number]
+
+
+def _sold_filters(start, end, sale_number, date_column="sale_date", number_column="sale_number"):
+    """Date bounds plus one sales order number, in placeholder order."""
+    date_sql, date_params = _sale_date_sql(start, end, column=date_column)
+    number_sql, number_params = _sale_order_sql(sale_number, column=number_column)
+    parts = [part for part in (date_sql, number_sql) if part]
+    return " AND ".join(parts), list(date_params) + list(number_params)
 
 
 def _sale_date_sql(start, end, column="w.sale_date"):

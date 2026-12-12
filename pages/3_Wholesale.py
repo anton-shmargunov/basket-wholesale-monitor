@@ -18,6 +18,7 @@ FILTER_KEYS = (
     "wholesale_brand",
     "wholesale_name",
     "wholesale_grade",
+    "wholesale_sale_order",
     "wholesale_group",
 )
 
@@ -73,14 +74,26 @@ with filter_cols[1]:
     group_by = st.selectbox("Group by", queries.WHOLESALE_GROUPS, key="wholesale_group")
     brand = st.text_input("Brand", key="wholesale_brand", help="Exact brand. Empty means any brand.")
     name = st.text_input("Name contains", key="wholesale_name")
-    ensure_choice("wholesale_grade", queries.GRADE_OPTIONS, default="")
-    grade = st.selectbox(
-        "Grade",
-        queries.GRADE_OPTIONS,
-        key="wholesale_grade",
-        format_func=lambda value: value if value else " ",
-        help=queries.GRADE_HELP,
-    )
+    grade_col, order_col = st.columns(2)
+    with grade_col:
+        ensure_choice("wholesale_grade", queries.GRADE_OPTIONS, default="")
+        grade = st.selectbox(
+            "Grade",
+            queries.GRADE_OPTIONS,
+            key="wholesale_grade",
+            format_func=lambda value: value if value else " ",
+            help=queries.GRADE_HELP,
+        )
+    with order_col:
+        sale_order_values = queries.sale_order_options()
+        ensure_choice("wholesale_sale_order", sale_order_values, default=queries.SALE_ORDER_TOTAL)
+        sale_order = st.selectbox(
+            "Sales Order Number",
+            sale_order_values,
+            key="wholesale_sale_order",
+            format_func=queries.format_sale_order,
+            help=queries.SALE_ORDER_HELP,
+        )
 with st.container(border=True):
     st.caption("Size")
     size_cols = st.columns(4)
@@ -104,6 +117,7 @@ shown.extend(
         "wholesale_brand",
         "wholesale_name",
         "wholesale_grade",
+        "wholesale_sale_order",
     ]
 )
 remember_widgets(shown)
@@ -142,12 +156,12 @@ if group_by == "Basket":
     )
 
 sold = queries.wholesale_count(
-    week, chosen_baskets, sku, size, section, aspect, rim, brand, name, start, end, grade, chosen_treads
+    week, chosen_baskets, sku, size, section, aspect, rim, brand, name, start, end, grade, chosen_treads, sale_order
 )
 st.metric("Sold", "{:,}".format(sold))
 
 rows = queries.wholesale_summary(
-    week, chosen_baskets, sku, size, section, aspect, rim, brand, name, group_by, start, end, grade, chosen_treads
+    week, chosen_baskets, sku, size, section, aspect, rim, brand, name, group_by, start, end, grade, chosen_treads, sale_order
 )
 if not rows:
     st.info("No wholesale sales match these filters.")

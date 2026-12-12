@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS saleable (
     tire_id VARCHAR,
     sku VARCHAR,
     majority VARCHAR,
-    location VARCHAR
+    location VARCHAR,
+    sale_number VARCHAR
 );
 """
 
@@ -112,11 +113,9 @@ def get_connection():
             _adopt_project_database()
             try:
                 _CONNECTION = _open_database(DB_PATH)
-            except duckdb.Error:
-                wal = Path(str(DB_PATH) + ".wal")
-                if not wal.is_file():
+            except duckdb.Error as exc:
+                if not _drop_stale_wal(exc):
                     raise
-                wal.unlink()
                 _CONNECTION = _open_database(DB_PATH)
         _ensure_sku_columns(_CONNECTION)
         _ensure_grade_columns(_CONNECTION)
@@ -201,6 +200,25 @@ def _checkpoint_if_free(connection):
     except duckdb.TransactionException as exc:
         if "other write transactions" not in str(exc):
             raise
+
+
+def _drop_stale_wal(exc):
+    """Remove a leftover write-ahead log after an open that is not a file lock.
+
+    Another process can still have the database open. Its log stays in place,
+    and the original error is kept, including the process that holds the file.
+    """
+    message = str(exc).lower()
+    if "being used by another process" in message or "already open" in message:
+        return False
+    wal = Path(str(DB_PATH) + ".wal")
+    if not wal.is_file():
+        return False
+    try:
+        wal.unlink()
+    except OSError:
+        return False
+    return True
 
 
 def _open_database(path):
@@ -344,10 +362,14 @@ def _ensure_saleable_table(connection):
             tire_id VARCHAR,
             sku VARCHAR,
             majority VARCHAR,
-            location VARCHAR
+            location VARCHAR,
+            sale_number VARCHAR
         )
         """
     )
+    columns = [row[0] for row in connection.execute("DESCRIBE saleable").fetchall()]
+    if "sale_number" not in columns:
+        connection.execute("ALTER TABLE saleable ADD COLUMN sale_number VARCHAR")
     connection.execute("CREATE INDEX IF NOT EXISTS idx_saleable_sku ON saleable (sku)")
 
 

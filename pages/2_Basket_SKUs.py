@@ -27,6 +27,7 @@ FILTER_KEYS = (
     "basket_brand",
     "basket_name",
     "basket_grade",
+    "basket_sale_order",
     "basket_group",
     "basket_wholesale_min",
     "basket_wholesale_max",
@@ -303,7 +304,7 @@ def _baskets_changed():
         st.session_state["basket_baskets"] = chosen
 
 
-def _saleable_section(pairs, week, baskets):
+def _saleable_section(pairs, week, baskets, sale_number):
     """Quant snapshot for the checked SKUs. Tracking stock is the selected baskets."""
     st.subheader("Saleable stock")
     st.caption(
@@ -318,9 +319,9 @@ def _saleable_section(pairs, week, baskets):
     if not pairs:
         st.caption("Select at least one SKU to see saleable tires.")
         return
-    summary = queries.saleable_summary(pairs, week, baskets)
-    total = queries.saleable_tire_count(pairs)
-    tires = queries.saleable_tires(pairs, limit=DISPLAY_LIMIT)
+    summary = queries.saleable_summary(pairs, week, baskets, sale_number)
+    total = queries.saleable_tire_count(pairs, sale_number)
+    tires = queries.saleable_tires(pairs, limit=DISPLAY_LIMIT, sale_number=sale_number)
     if total == 0:
         st.caption("The selected SKUs have no saleable tires in the loaded quant report.")
     elif total > DISPLAY_LIMIT:
@@ -479,14 +480,26 @@ with st.container(border=True):
         )
         brand = st.text_input("Brand", key="basket_brand", help="Exact brand. Empty means any brand.")
         name = st.text_input("Name contains", key="basket_name")
-        ensure_choice("basket_grade", queries.GRADE_OPTIONS, default="")
-        grade = st.selectbox(
-            "Grade",
-            queries.GRADE_OPTIONS,
-            key="basket_grade",
-            format_func=lambda value: value if value else " ",
-            help=queries.GRADE_HELP,
-        )
+        grade_col, order_col = st.columns(2)
+        with grade_col:
+            ensure_choice("basket_grade", queries.GRADE_OPTIONS, default="")
+            grade = st.selectbox(
+                "Grade",
+                queries.GRADE_OPTIONS,
+                key="basket_grade",
+                format_func=lambda value: value if value else " ",
+                help=queries.GRADE_HELP,
+            )
+        with order_col:
+            sale_order_values = queries.sale_order_options()
+            ensure_choice("basket_sale_order", sale_order_values, default=queries.SALE_ORDER_TOTAL)
+            sale_order = st.selectbox(
+                "Sales Order Number",
+                sale_order_values,
+                key="basket_sale_order",
+                format_func=queries.format_sale_order,
+                help=queries.SALE_ORDER_HELP,
+            )
     with st.container(border=True):
         st.caption("Size")
         size_cols = st.columns(4)
@@ -570,6 +583,7 @@ grouped_rows = queries.basket_grouped(
     outside_only,
     grade,
     treads=chosen_treads,
+    sale_number=sale_order,
 )
 sku_rows = queries.basket_rows(
     week,
@@ -590,6 +604,7 @@ sku_rows = queries.basket_rows(
     outside_only=outside_only,
     grade=grade,
     treads=chosen_treads,
+    sale_number=sale_order,
 )
 filtered_rows, working_rows = _working_rows(grouped_rows, sku_rows, group_by)
 summary = _sum_up(working_rows)
@@ -693,4 +708,5 @@ _saleable_section(
     saleable_pairs,
     week,
     None if outside_only else query_baskets,
+    sale_order,
 )
