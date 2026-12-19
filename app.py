@@ -3,9 +3,30 @@ from pathlib import Path
 import streamlit as st
 
 from bskuw import queries
+from bskuw.auth import current_name, is_logged_in, log_out, login_form
 from bskuw.db import get_connection
 
 LOGO = Path(__file__).resolve().parent / "assets" / "sidebar_transparent.png"
+
+
+def public_home():
+    st.title("Basket-Wholesale Monitor (BWM)")
+    st.caption("v.1.0.2")
+    st.caption("Tracking baskets, SKU attributes, and wholesale sales on this machine.")
+    st.caption("On Data, download the database to keep a copy on your computer. Upload that file to open it again.")
+    st.markdown(
+        """
+        <style>
+        [data-testid="stForm"] {
+            max-width: 22rem;
+            margin-left: auto;
+            margin-right: auto;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    login_form()
 
 
 def home():
@@ -24,7 +45,7 @@ def home():
     if info["sku_source"]:
         st.caption("SKU attributes loaded from {}.".format(info["sku_source"]))
     elif info["tracking_rows"]:
-        st.caption("Sizes, brands, and names stay blank until a quant file or MySQL is loaded on Data.")
+        st.caption("Sizes, brands, and names stay blank until a quant file or Clear Data is loaded on Data.")
 
     if info["weeks"]:
         st.subheader("Weeks in the tracking table")
@@ -40,6 +61,11 @@ st.set_page_config(
 )
 with st.sidebar:
     st.image(str(LOGO), width="stretch")
+    if is_logged_in():
+        st.caption(current_name())
+        if st.button("Log out"):
+            log_out()
+            st.rerun()
 st.markdown(
     """
     <style>
@@ -59,11 +85,21 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
-st.navigation(
-    [
+if is_logged_in():
+    pages = [
         st.Page(home, title="Home", default=True),
         st.Page("pages/1_Data.py", title="Data"),
         st.Page("pages/2_Basket_SKUs.py", title="Basket SKUs"),
         st.Page("pages/3_Wholesale.py", title="Wholesale"),
     ]
-).run()
+else:
+    st.markdown(
+        """
+        <style>
+        [data-testid="stSidebarNav"] { display: none; }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    pages = [st.Page(public_home, title="Home", default=True)]
+st.navigation(pages).run()

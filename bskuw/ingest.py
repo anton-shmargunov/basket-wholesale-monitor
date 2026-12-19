@@ -1,6 +1,7 @@
 """Load tracking, SKU attributes, and wholesale sales into DuckDB."""
 
 import csv
+import shutil
 import tempfile
 import zipfile
 from pathlib import Path
@@ -38,16 +39,27 @@ QUANT_COLUMNS = (
 WHOLESALE_LOCATION = "Physical Locations / FRD / Utilisation Scrap"
 # A tire whose Location contains this text is in saleable stock. The match is the substring.
 SALEABLE_MARK = "Saleable"
+# Label stored on rows loaded from the Clear Data MySQL database.
+CLEAR_DATA_SOURCE = "Clear Data"
+# Rows copied per progress update. The id index makes each slice a range read.
+CLEAR_DATA_BATCH = 100000
 
 
-def load_tracking(path, on_progress=None):
-    """Replace tracking rows for every week present in this file."""
+def load_tracking(path, on_progress=None, on_bytes=None):
+    """Replace tracking rows for every week present in this file.
+
+    on_bytes(seen, total) runs while a CSV is counted. on_progress(retrieved, total)
+    runs as rows are read.
+    """
     path = _existing_file(path, "Tracking")
     suffix = path.suffix.lower()
     if path.name.startswith("~$"):
         raise ValueError("This is an Excel lock file, not the report. Close the file chooser and pick the .xlsx itself.")
     if suffix == ".csv":
-        _tracking_stage_from_csv(path)
+        total = _count_csv_rows(path, on_bytes)
+        if on_progress:
+            on_progress(0, total)
+        _tracking_stage_from_csv(path, total, on_progress)
     elif suffix == ".xlsx":
         _tracking_stage_from_xlsx(path, on_progress=on_progress)
     else:
@@ -74,13 +86,18 @@ def load_tracking(path, on_progress=None):
     return {"rows": staged, "weeks": weeks, "baskets": baskets, "source_file": str(path)}
 
 
-def load_quant(path):
+def load_quant(path, on_progress=None, on_bytes=None, on_save=None, on_step=None, on_detail=None):
     """Replace sku_dim and wholesale sales from one quant CSV.
 
     The file is scanned once. Wholesale rows are tires whose Location is
     WHOLESALE_LOCATION. Saleable rows are tires whose Location contains
     SALEABLE_MARK, one row per tire, including its ID. The stored date is
     Incoming date to saleable location.
+
+    on_bytes(seen, total) runs while rows are counted. on_progress(retrieved, total)
+    runs as those rows are read. on_save(saved, total) runs while those rows are
+    written. on_step(label) runs for each table built after that. on_detail(label)
+    updates the SKU step while that table is built.
     """
     path = _existing_file(path, "Quant")
     if path.stat().st_size == 0:
@@ -90,16 +107,243 @@ def load_quant(path):
     if path.suffix.lower() != ".csv":
         raise ValueError("Quant report must be a .csv file.")
 
+    total = _count_csv_rows(path, on_bytes)
+    if on_progress:
+        on_progress(0, total)
     header = _header(path)
     mapping = _match_columns(header, QUANT_COLUMNS, path.name)
-    _quant_raw(path, mapping)
-    _sku_stage_from_quant()
-    _wholesale_stage_from_quant(path)
+    _quant_raw(path, mapping, total, on_progress, on_save)
+    if on_step:
+        on_step("Building SKU attributes…")
+    _sku_stage_from_quant("quant", on_detail=on_detail)
+    if on_step:
+        on_step("Building wholesale sales…")
+    _wholesale_stage_from_quant(str(path))
+    if on_step:
+        on_step("Building saleable tires…")
     _saleable_stage_from_quant()
+    if on_step:
+        on_step("Replacing stored tables…")
+    return _store_quant_tables(str(path))
 
+
+def capture_quant_last_date(path):
+    """Store the latest incoming date to saleable location in the whole quant file.
+
+    This reads every row, not only wholesale sales. The loaded tables stay as they are.
+    """
+    path = _existing_file(path, "Quant")
+    header = _header(path)
+    mapping = _match_columns(header, QUANT_COLUMNS, path.name)
+    column = _quote(mapping["incoming date to saleable location"])
+    last_sale_date = db.fetch_one(
+        """
+        SELECT max(parse_sale_date(NULLIF(trim(CAST({column} AS VARCHAR)), '')))
+        FROM read_csv(?, header = true, all_varchar = true)
+        """.format(column=column),
+        [str(path)],
+    )[0]
+    db.ensure_quant_report()
+    with db.transaction():
+        db.execute("DELETE FROM quant_report")
+        db.execute(
+            "INSERT INTO quant_report (source_file, last_sale_date) VALUES (?, ?)",
+            [str(path), last_sale_date],
+        )
+    return last_sale_date
+
+
+def load_clear_data(on_progress=None):
+    """Replace SKU attributes, wholesale sales, and saleable tires from Clear Data.
+
+    One clear_quant row is one tire. Location is the full location name.
+    Wholesale is the utilisation-scrap location. Saleable is a name containing
+    Saleable. The incoming date is clear_quant.input_date. The sales order
+    number is clear_sale_order.name. DuckDB reads the MySQL result directly.
+
+    on_progress(retrieved, total) is called after the count and after each batch.
+    """
+    from bskuw.settings import mysql_settings
+
+    settings = mysql_settings()
+    _quant_raw_table()
+    try:
+        _attach_clear_data(settings)
+        total = int(_mysql_value("SELECT COUNT(*) FROM clear_data.clear_quant") or 0)
+        if on_progress:
+            on_progress(0, total)
+        after_id = None
+        retrieved = 0
+        while retrieved < total:
+            end_id = _quant_batch_end(after_id)
+            db.execute(
+                "INSERT INTO quant_raw SELECT * FROM mysql_query('clear_mysql', ?, stream_results := true)",
+                [_CLEAR_DATA_SQL + "\n" + _quant_id_filter(after_id, end_id)],
+            )
+            if end_id is None:
+                retrieved = total
+            else:
+                retrieved += CLEAR_DATA_BATCH
+                after_id = end_id
+            if on_progress:
+                on_progress(min(retrieved, total), total)
+    except Exception as exc:
+        _raise_clear_data_error(exc, settings)
+    finally:
+        _detach_clear_data()
+
+    _sku_stage_from_quant(CLEAR_DATA_SOURCE)
+    _wholesale_stage_from_quant(CLEAR_DATA_SOURCE)
+    _saleable_stage_from_quant()
+    return _store_quant_tables(CLEAR_DATA_SOURCE)
+
+
+def _mysql_value(sql):
+    row = db.fetch_one("SELECT * FROM mysql_query('clear_mysql', ?)", [sql])
+    if row is None:
+        return None
+    return row[0]
+
+
+def _quant_batch_end(after_id):
+    """Return the last quant id in the next batch, or None when fewer rows remain."""
+    where = ""
+    if after_id is not None:
+        where = "WHERE id > {after}".format(after=int(after_id))
+    sql = (
+        "SELECT id FROM clear_data.clear_quant {where} "
+        "ORDER BY id LIMIT 1 OFFSET {offset}"
+    ).format(where=where, offset=CLEAR_DATA_BATCH - 1)
+    value = _mysql_value(sql)
+    if value is None:
+        return None
+    return int(value)
+
+
+def _quant_id_filter(after_id, end_id):
+    parts = []
+    if after_id is not None:
+        parts.append("quants.id > {after}".format(after=int(after_id)))
+    if end_id is not None:
+        parts.append("quants.id <= {end}".format(end=int(end_id)))
+    if not parts:
+        return ""
+    return "WHERE " + " AND ".join(parts)
+
+
+def _attach_clear_data(settings):
+    """Attach Clear Data for this connection. The secret stays in memory only."""
+    db.execute("INSTALL mysql")
+    db.execute("LOAD mysql")
+    _detach_clear_data()
+    db.execute(
+        """
+        CREATE TEMPORARY SECRET clear_data_mysql (
+            TYPE MYSQL,
+            HOST {host},
+            PORT {port},
+            USER {user},
+            PASSWORD {password},
+            DATABASE {database}
+        )
+        """.format(
+            host=_sql_literal(settings["host"]),
+            port=int(settings["port"]),
+            user=_sql_literal(settings["user"]),
+            password=_sql_literal(settings["password"]),
+            database=_sql_literal(settings["database"]),
+        )
+    )
+    db.execute("ATTACH '' AS clear_mysql (TYPE mysql, SECRET clear_data_mysql)")
+
+
+def _detach_clear_data():
+    for statement in (
+        "DETACH DATABASE IF EXISTS clear_mysql",
+        "DROP SECRET IF EXISTS clear_data_mysql",
+    ):
+        try:
+            db.execute(statement)
+        except Exception:
+            pass
+
+
+def _sql_literal(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _raise_clear_data_error(exc, settings):
+    text = str(exc)
+    for key in ("password", "user", "host"):
+        value = str(settings.get(key) or "")
+        if not value:
+            continue
+        text = text.replace(value, "***")
+        text = text.replace(value.replace("'", "''"), "***")
+    raise RuntimeError(text) from None
+
+
+_CLEAR_DATA_SQL = """
+SELECT
+    CAST(quants.id AS CHAR),
+    NULLIF(TRIM(sku.sku), ''),
+    NULLIF(TRIM(sku.name), ''),
+    NULLIF(TRIM(sku.brand), ''),
+    NULLIF(TRIM(sku.model), ''),
+    NULLIF(TRIM(sku.size), ''),
+    NULLIF(TRIM(sku.section), ''),
+    NULLIF(TRIM(sku.aspect), ''),
+    NULLIF(TRIM(sku.rim), ''),
+    NULLIF(TRIM(sku.tread), ''),
+    NULLIF(TRIM(quants.`condition`), ''),
+    NULLIF(TRIM(sku.category), ''),
+    NULLIF(TRIM(skuvariants.majority), ''),
+    NULLIF(TRIM(locations.name), ''),
+    DATE_FORMAT(quants.input_date, '%Y-%m-%d %H:%i:%s'),
+    NULLIF(TRIM(so.name), '')
+FROM clear_data.clear_quant AS quants
+LEFT JOIN clear_data.clear_skuvariant AS skuvariants
+    ON quants.skuvariant_id = skuvariants.id
+LEFT JOIN clear_data.clear_sku AS sku
+    ON skuvariants.sku_id = sku.id
+LEFT JOIN clear_data.clear_location AS locations
+    ON quants.location_id = locations.id
+LEFT JOIN clear_data.clear_sale_order AS so
+    ON quants.sale_order_id = so.id
+"""
+
+
+def _quant_raw_table():
+    db.execute("DROP TABLE IF EXISTS quant_raw")
+    db.execute(
+        """
+        CREATE TEMP TABLE quant_raw (
+            id VARCHAR,
+            sku VARCHAR,
+            name VARCHAR,
+            brand VARCHAR,
+            model VARCHAR,
+            size VARCHAR,
+            section VARCHAR,
+            aspect VARCHAR,
+            rim VARCHAR,
+            tread VARCHAR,
+            condition VARCHAR,
+            internal_category VARCHAR,
+            majority VARCHAR,
+            location VARCHAR,
+            incoming_date_raw VARCHAR,
+            sale_number VARCHAR
+        )
+        """
+    )
+
+
+def _store_quant_tables(source_file):
+    """Replace the stored quant tables from quant_raw's staged tables."""
     sku_rows = db.fetch_one("SELECT count(*) FROM sku_stage")[0]
     if not sku_rows:
-        raise ValueError("The quant file returned no SKUs. The previous tables were left unchanged.")
+        raise ValueError("The load returned no SKUs. The previous tables were left unchanged.")
     wholesale_rows = db.fetch_one("SELECT count(*) FROM wholesale_stage")[0]
     saleable_rows = db.fetch_one("SELECT count(*) FROM saleable_stage")[0]
     unparsed_dates = db.fetch_one(
@@ -118,7 +362,7 @@ def load_quant(path):
         db.execute("DELETE FROM quant_report")
         db.execute(
             "INSERT INTO quant_report (source_file, last_sale_date) VALUES (?, ?)",
-            [str(path), last_sale_date],
+            [source_file, last_sale_date],
         )
         db.execute("DELETE FROM sku_dim")
         db.execute(
@@ -155,123 +399,11 @@ def load_quant(path):
         "saleable_rows": saleable_rows,
         "unparsed_dates": unparsed_dates,
         "last_sale_date": last_sale_date,
-        "source": "quant",
+        "source": source_file,
     }
 
 
-def capture_quant_last_date(path):
-    """Store the latest incoming date to saleable location in the whole quant file.
-
-    This reads every row, not only wholesale sales. The loaded tables stay as they are.
-    """
-    path = _existing_file(path, "Quant")
-    header = _header(path)
-    mapping = _match_columns(header, QUANT_COLUMNS, path.name)
-    column = _quote(mapping["incoming date to saleable location"])
-    last_sale_date = db.fetch_one(
-        """
-        SELECT max(parse_sale_date(NULLIF(trim(CAST({column} AS VARCHAR)), '')))
-        FROM read_csv(?, header = true, all_varchar = true)
-        """.format(column=column),
-        [str(path)],
-    )[0]
-    db.ensure_quant_report()
-    with db.transaction():
-        db.execute("DELETE FROM quant_report")
-        db.execute(
-            "INSERT INTO quant_report (source_file, last_sale_date) VALUES (?, ?)",
-            [str(path), last_sale_date],
-        )
-    return last_sale_date
-
-
-def load_mysql():
-    """Replace sku_dim from clear_data.clear_sku. Does not load wholesale sales."""
-    import pymysql
-
-    from bskuw.settings import mysql_settings
-
-    settings = mysql_settings()
-    connection = pymysql.connect(
-        host=settings["host"],
-        port=settings["port"],
-        user=settings["user"],
-        password=settings["password"],
-        database=settings["database"],
-        charset="utf8mb4",
-        cursorclass=pymysql.cursors.SSCursor,
-    )
-    try:
-        cursor = connection.cursor()
-        cursor.execute(
-            """
-            SELECT sku, name, brand, model, size, tread, condition
-            FROM clear_data.clear_sku
-            """
-        )
-        db.execute("DROP TABLE IF EXISTS sku_stage")
-        db.execute(
-            """
-            CREATE TEMP TABLE sku_stage (
-                sku VARCHAR,
-                name VARCHAR,
-                brand VARCHAR,
-                model VARCHAR,
-                size VARCHAR,
-                section VARCHAR,
-                aspect VARCHAR,
-                rim VARCHAR,
-                tread VARCHAR,
-                condition VARCHAR,
-                internal_category VARCHAR,
-                majority VARCHAR,
-                source VARCHAR
-            )
-            """
-        )
-        while True:
-            batch = cursor.fetchmany(5000)
-            if not batch:
-                break
-            rows = [_mysql_row(row) for row in batch]
-            rows = [row for row in rows if row is not None]
-            if rows:
-                db.executemany(
-                    "INSERT INTO sku_stage VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, NULL, NULL, 'mysql')",
-                    rows,
-                )
-    finally:
-        connection.close()
-
-    db.execute("DROP TABLE IF EXISTS sku_stage_grouped")
-    db.execute(
-        """
-        CREATE TEMP TABLE sku_stage_grouped AS
-        SELECT
-            sku,
-            mode(name) AS name,
-            mode(brand) AS brand,
-            mode(model) AS model,
-            mode(size) AS size,
-            NULL AS section,
-            NULL AS aspect,
-            NULL AS rim,
-            mode(tread) AS tread,
-            mode(condition) AS condition,
-            NULL AS internal_category,
-            NULL AS majority,
-            'mysql' AS source
-        FROM sku_stage
-        WHERE sku IS NOT NULL
-        GROUP BY sku
-        """
-    )
-    db.execute("DROP TABLE sku_stage")
-    db.execute("ALTER TABLE sku_stage_grouped RENAME TO sku_stage")
-    return _replace_sku_dim("mysql")
-
-
-def _quant_raw(path, mapping):
+def _quant_raw(path, mapping, total, on_progress, on_save=None):
     fields = (
         ("id", "id"),
         ("sku", "sku"),
@@ -297,41 +429,107 @@ def _quant_raw(path, mapping):
         )
         for key, alias in fields
     )
-    db.execute("DROP TABLE IF EXISTS quant_raw")
-    db.execute(
+    _quant_raw_table()
+    _fill_from_query(
+        "quant_raw",
         """
-        CREATE TEMP TABLE quant_raw AS
         SELECT {select_list}
         FROM read_csv(?, header = true, all_varchar = true)
         """.format(select_list=select_list),
         [str(path)],
+        total,
+        on_progress,
+        100000,
+        on_save,
     )
 
 
-def _sku_stage_from_quant():
+_SKU_VALUE_COLUMNS = (
+    "name",
+    "brand",
+    "model",
+    "size",
+    "section",
+    "aspect",
+    "rim",
+    "tread",
+    "condition",
+    "internal_category",
+    "majority",
+)
+
+
+def _sku_stage_from_quant(source, on_detail=None):
+    """Keep the most common value of each SKU attribute.
+
+    Counting the distinct combinations once, then picking the most common
+    value from that small table, matches mode() without scanning every tire
+    once per attribute.
+    """
+    if on_detail:
+        on_detail("Grouping SKU rows…")
+    db.execute("DROP TABLE IF EXISTS sku_grouped")
     db.execute("DROP TABLE IF EXISTS sku_stage")
-    db.execute(
-        """
-        CREATE TEMP TABLE sku_stage AS
-        SELECT
-            sku,
-            mode(name) AS name,
-            mode(brand) AS brand,
-            mode(model) AS model,
-            mode(size) AS size,
-            mode(section) AS section,
-            mode(aspect) AS aspect,
-            mode(rim) AS rim,
-            mode(tread) AS tread,
-            mode(condition) AS condition,
-            mode(internal_category) AS internal_category,
-            mode(majority) AS majority,
-            'quant' AS source
-        FROM quant_raw
-        WHERE sku IS NOT NULL
-        GROUP BY sku
-        """
-    )
+    try:
+        db.execute(
+            """
+            CREATE TEMP TABLE sku_grouped AS
+            SELECT
+                sku,
+                name,
+                brand,
+                model,
+                size,
+                section,
+                aspect,
+                rim,
+                tread,
+                condition,
+                internal_category,
+                majority,
+                count(*)::BIGINT AS n
+            FROM quant_raw
+            WHERE sku IS NOT NULL
+            GROUP BY ALL
+            """
+        )
+        if on_detail:
+            on_detail("Choosing the most common SKU values…")
+        values = ", ".join(
+            '{column}.val AS {column}'.format(column=_quote(column))
+            for column in _SKU_VALUE_COLUMNS
+        )
+        joins = "\n".join(_sku_mode_join(column) for column in _SKU_VALUE_COLUMNS)
+        db.execute(
+            """
+            CREATE TEMP TABLE sku_stage AS
+            SELECT
+                skus.sku,
+                {values},
+                ? AS source
+            FROM (SELECT DISTINCT sku FROM sku_grouped) skus
+            {joins}
+            """.format(values=values, joins=joins),
+            [source],
+        )
+    finally:
+        db.execute("DROP TABLE IF EXISTS sku_grouped")
+
+
+def _sku_mode_join(column):
+    quoted = _quote(column)
+    return """
+        LEFT JOIN (
+            SELECT sku, arg_max({column}, c) AS val
+            FROM (
+                SELECT sku, {column}, sum(n) AS c
+                FROM sku_grouped
+                WHERE {column} IS NOT NULL
+                GROUP BY sku, {column}
+            )
+            GROUP BY sku
+        ) {quoted} ON {quoted}.sku = skus.sku
+        """.format(column=column, quoted=quoted)
 
 
 def _saleable_stage_from_quant():
@@ -354,7 +552,7 @@ def _saleable_stage_from_quant():
     )
 
 
-def _wholesale_stage_from_quant(path):
+def _wholesale_stage_from_quant(source_file):
     db.execute("DROP TABLE IF EXISTS wholesale_stage")
     db.execute(
         """
@@ -368,38 +566,17 @@ def _wholesale_stage_from_quant(path):
         FROM quant_raw
         WHERE location = ?
         """,
-        [str(path), WHOLESALE_LOCATION],
+        [source_file, WHOLESALE_LOCATION],
     )
 
 
-def _replace_sku_dim(source):
-    staged = db.fetch_one("SELECT count(*) FROM sku_stage")[0]
-    if not staged:
-        raise ValueError(f"The {source} source returned no SKUs. The previous SKU table was left unchanged.")
-    with db.transaction():
-        db.execute("DELETE FROM sku_dim")
-        db.execute(
-            """
-            INSERT INTO sku_dim (
-                sku, name, brand, model, size, section, aspect, rim, tread, condition,
-                internal_category, majority, source
-            )
-            SELECT
-                sku, name, brand, model, size, section, aspect, rim, tread, condition,
-                internal_category, majority, source
-            FROM sku_stage
-            """
-        )
-    return {"rows": staged, "source": source}
-
-
-def _tracking_stage_from_csv(path):
+def _tracking_stage_from_csv(path, total, on_progress):
     header = _header(path)
     mapping = _match_columns(header, TRACKING_COLUMNS, path.name)
-    db.execute("DROP TABLE IF EXISTS tracking_stage")
-    db.execute(
+    _empty_tracking_stage()
+    _fill_from_query(
+        "tracking_stage",
         """
-        CREATE TEMP TABLE tracking_stage AS
         SELECT
             NULLIF(trim(CAST({week} AS VARCHAR)), '') AS year_week,
             NULLIF(regexp_replace(trim(CAST({basket} AS VARCHAR)), '\\.0$', ''), '') AS basket,
@@ -418,18 +595,26 @@ def _tracking_stage_from_csv(path):
             grade=_grade_select(_optional_column(header, "grade")),
         ),
         [str(path), str(path)],
+        total,
+        on_progress,
+        20000,
     )
+    if on_progress:
+        on_progress(total, total)
     _keep_tracking_sku_rows()
 
 
 def _tracking_stage_from_xlsx(path, on_progress=None):
-    if _try_tracking_stage_from_duckdb(path, path):
-        _keep_tracking_sku_rows()
+    total = _xlsx_data_rows(path)
+    if on_progress and total:
+        on_progress(0, total)
+    if _try_tracking_stage_from_duckdb(path, path, total, on_progress):
+        _finish_tracking_stage(total, on_progress)
         return
     repaired = _plain_styles_copy(path)
     try:
-        if repaired is not None and _try_tracking_stage_from_duckdb(repaired, path):
-            _keep_tracking_sku_rows()
+        if repaired is not None and _try_tracking_stage_from_duckdb(repaired, path, total, on_progress):
+            _finish_tracking_stage(total, on_progress)
             return
     finally:
         if repaired is not None:
@@ -437,41 +622,51 @@ def _tracking_stage_from_xlsx(path, on_progress=None):
                 repaired.unlink(missing_ok=True)
             except OSError:
                 pass
-    _tracking_stage_from_openpyxl(path, on_progress=on_progress)
+    _tracking_stage_from_openpyxl(path, total, on_progress)
+    _finish_tracking_stage(total, on_progress)
 
 
-def _try_tracking_stage_from_duckdb(read_path, source_file):
+def _finish_tracking_stage(total, on_progress):
+    if on_progress:
+        if not total:
+            total = db.fetch_one("SELECT count(*) FROM tracking_stage")[0] or 0
+        on_progress(total, total)
+    _keep_tracking_sku_rows()
+
+
+def _try_tracking_stage_from_duckdb(read_path, source_file, total, on_progress):
     """Project the tracking columns with read_xlsx.
 
     all_varchar keeps a trailing Total row from aborting the scan. Callers
     drop rows whose SKU does not start with SKU. A file without grade is read
     again with an empty grade.
     """
-    if _try_tracking_xlsx(read_path, source_file, True):
+    if _try_tracking_xlsx(read_path, source_file, True, total, on_progress):
         return True
-    return _try_tracking_xlsx(read_path, source_file, False)
+    return _try_tracking_xlsx(read_path, source_file, False, total, on_progress)
 
 
-def _try_tracking_xlsx(read_path, source_file, with_grade):
+def _try_tracking_xlsx(read_path, source_file, with_grade, total, on_progress):
     grade_sql = 'NULLIF(upper(trim(CAST("grade" AS VARCHAR))), \'\')' if with_grade else "CAST(NULL AS VARCHAR)"
+    select_sql = """
+        SELECT
+            NULLIF(trim(CAST("year_week" AS VARCHAR)), '') AS year_week,
+            NULLIF(regexp_replace(trim(CAST("basket" AS VARCHAR)), '\\.0$', ''), '') AS basket,
+            NULLIF(trim(CAST("product BS" AS VARCHAR)), '') AS product_bs,
+            NULLIF(trim(CAST("SKU" AS VARCHAR)), '') AS sku,
+            TRY_CAST("StockQty_W" AS DOUBLE) AS stock_qty_w,
+            ? AS source_file,
+            {grade} AS grade
+        FROM read_xlsx(?, header = true, all_varchar = true, sheet = 'Export')
+        """.format(grade=grade_sql)
+    params = [str(source_file), str(read_path)]
     try:
         _load_excel_extension()
-        db.execute("DROP TABLE IF EXISTS tracking_stage")
-        db.execute(
-            """
-            CREATE TEMP TABLE tracking_stage AS
-            SELECT
-                NULLIF(trim(CAST("year_week" AS VARCHAR)), '') AS year_week,
-                NULLIF(regexp_replace(trim(CAST("basket" AS VARCHAR)), '\\.0$', ''), '') AS basket,
-                NULLIF(trim(CAST("product BS" AS VARCHAR)), '') AS product_bs,
-                NULLIF(trim(CAST("SKU" AS VARCHAR)), '') AS sku,
-                TRY_CAST("StockQty_W" AS DOUBLE) AS stock_qty_w,
-                ? AS source_file,
-                {grade} AS grade
-            FROM read_xlsx(?, header = true, all_varchar = true, sheet = 'Export')
-            """.format(grade=grade_sql),
-            [str(source_file), str(read_path)],
-        )
+        _empty_tracking_stage()
+        if on_progress is None:
+            db.execute("INSERT INTO tracking_stage " + select_sql, params)
+        else:
+            _fill_from_query("tracking_stage", select_sql, params, total, on_progress, 20000)
         return True
     except Exception:
         _clear_failed_read()
@@ -529,23 +724,10 @@ def _load_excel_extension():
         connection.execute("LOAD excel")
 
 
-def _tracking_stage_from_openpyxl(path, on_progress=None):
+def _tracking_stage_from_openpyxl(path, total, on_progress=None):
     from openpyxl import load_workbook
 
-    db.execute("DROP TABLE IF EXISTS tracking_stage")
-    db.execute(
-        """
-        CREATE TEMP TABLE tracking_stage (
-            year_week VARCHAR,
-            basket VARCHAR,
-            product_bs VARCHAR,
-            sku VARCHAR,
-            stock_qty_w DOUBLE,
-            source_file VARCHAR,
-            grade VARCHAR
-        )
-        """
-    )
+    _empty_tracking_stage()
     workbook = load_workbook(path, read_only=True, data_only=True)
     try:
         sheet = workbook["Export"] if "Export" in workbook.sheetnames else workbook.active
@@ -562,22 +744,22 @@ def _tracking_stage_from_openpyxl(path, on_progress=None):
             indexes["grade"] = names.index(grade_name)
         source = str(path)
         batch = []
-        kept = 0
+        seen = 0
         for raw in row_iter:
+            seen += 1
             record = _tracking_record(raw, indexes, source)
-            if record is None:
-                continue
-            batch.append(record)
-            kept += 1
+            if record is not None:
+                batch.append(record)
             if len(batch) >= 5000:
                 db.executemany("INSERT INTO tracking_stage VALUES (?, ?, ?, ?, ?, ?, ?)", batch)
                 batch = []
-                if on_progress:
-                    on_progress(kept)
+            if on_progress and seen % 5000 == 0:
+                if total:
+                    on_progress(min(seen, total), total)
+                else:
+                    on_progress(seen, None)
         if batch:
             db.executemany("INSERT INTO tracking_stage VALUES (?, ?, ?, ?, ?, ?, ?)", batch)
-            if on_progress:
-                on_progress(kept)
     finally:
         workbook.close()
 
@@ -620,19 +802,161 @@ def _keep_tracking_sku_rows():
     )
 
 
-def _mysql_row(row):
-    sku = _as_text(row[0])
-    if not sku:
-        return None
-    return (
-        sku,
-        _as_text(row[1]),
-        _as_text(row[2]),
-        _as_text(row[3]),
-        _as_text(row[4]),
-        _as_text(row[5]),
-        _as_text(row[6]),
+def _empty_tracking_stage():
+    db.execute("DROP TABLE IF EXISTS tracking_stage")
+    db.execute(
+        """
+        CREATE TEMP TABLE tracking_stage (
+            year_week VARCHAR,
+            basket VARCHAR,
+            product_bs VARCHAR,
+            sku VARCHAR,
+            stock_qty_w DOUBLE,
+            source_file VARCHAR,
+            grade VARCHAR
+        )
+        """
     )
+
+
+def _fill_from_query(table, sql, params, total, on_progress, batch_rows, on_save=None):
+    """Read a query in batches and insert it. Progress follows rows read.
+
+    on_save(saved, total) is called while the batches are written into the table.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    if table not in ("quant_raw", "tracking_stage"):
+        raise ValueError("Unexpected load table.")
+    directory = Path(tempfile.mkdtemp(prefix="bskuw-load-"))
+    parts = []
+    part_rows = []
+    retrieved = 0
+    try:
+        with db.scan(sql, params) as connection:
+            reader = connection.fetch_record_batch(batch_rows)
+            while True:
+                try:
+                    batch = reader.read_next_batch()
+                except StopIteration:
+                    break
+                if not batch.num_rows:
+                    continue
+                part = directory / "part-{0}.parquet".format(len(parts))
+                pq.write_table(pa.Table.from_batches([batch]), str(part))
+                parts.append(str(part))
+                part_rows.append(batch.num_rows)
+                retrieved += batch.num_rows
+                if on_progress is not None:
+                    if total:
+                        on_progress(min(retrieved, total), total)
+                    else:
+                        on_progress(retrieved, None)
+        if parts:
+            expected = total or retrieved
+            saved = 0
+            if on_save is not None:
+                on_save(0, expected)
+            for part, rows in zip(parts, part_rows):
+                db.execute(
+                    "INSERT INTO {table} SELECT * FROM read_parquet(?)".format(table=table),
+                    [str(part)],
+                )
+                saved += rows
+                if on_save is not None:
+                    on_save(min(saved, expected), expected)
+    finally:
+        shutil.rmtree(str(directory), ignore_errors=True)
+    return retrieved
+
+
+def _count_csv_rows(path, on_bytes=None):
+    """Count data rows by newlines. A header row is not included."""
+    total_bytes = path.stat().st_size
+    seen = 0
+    newlines = 0
+    last = b""
+    with path.open("rb") as handle:
+        while True:
+            blob = handle.read(8 * 1024 * 1024)
+            if not blob:
+                break
+            newlines += blob.count(b"\n")
+            last = blob[-1:]
+            seen += len(blob)
+            if on_bytes is not None:
+                on_bytes(seen, total_bytes)
+    rows = newlines if last == b"\n" else newlines + 1
+    return max(rows - 1, 0)
+
+
+def _xlsx_data_rows(path):
+    """Rows under the header, from the sheet dimension record.
+
+    Opening the workbook scans every cell, which is slower than the load itself.
+    The dimension is a few bytes at the start of the sheet. None means it was
+    missing, so the load starts without a separate count.
+    """
+    import xml.etree.ElementTree as ET
+
+    main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    office_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    try:
+        with zipfile.ZipFile(path) as archive:
+            workbook = ET.fromstring(archive.read("xl/workbook.xml"))
+            rels = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
+            targets = {}
+            for node in rels:
+                rid = node.attrib.get("Id")
+                target = (node.attrib.get("Target") or "").replace("\\", "/")
+                if not rid or not target:
+                    continue
+                if target.startswith("/"):
+                    target = target.lstrip("/")
+                elif not target.startswith("xl/"):
+                    target = "xl/" + target
+                targets[rid] = target
+            chosen = None
+            for sheet in workbook.iter("{%s}sheet" % main):
+                rid = sheet.attrib.get("{%s}id" % office_rel)
+                sheet_path = targets.get(rid)
+                if not sheet_path:
+                    continue
+                if chosen is None:
+                    chosen = sheet_path
+                if sheet.attrib.get("name") == "Export":
+                    chosen = sheet_path
+                    break
+            if not chosen or chosen not in archive.namelist():
+                return None
+            return _sheet_dimension_rows(archive, chosen)
+    except Exception:
+        return None
+
+
+def _sheet_dimension_rows(archive, sheet_path):
+    import re
+
+    pattern = re.compile(
+        br"dimension[^>]*ref=[\"']([A-Za-z]+)(\d+)(?::([A-Za-z]+)(\d+))?[\"']"
+    )
+    with archive.open(sheet_path) as handle:
+        blob = b""
+        while len(blob) < 1024 * 1024:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            blob += chunk
+            if b"sheetData" in blob and b"dimension" in blob:
+                break
+    match = pattern.search(blob)
+    if not match:
+        return None
+    last_row = int(match.group(4) or match.group(2))
+    if last_row <= 1 or last_row >= 1048576:
+        return None
+    return last_row - 1
 
 
 def _existing_file(path, label):

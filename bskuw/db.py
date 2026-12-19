@@ -123,6 +123,20 @@ def get_connection():
         return _CONNECTION
 
 
+def database_bytes():
+    """Bytes in the open database file plus its write-ahead log."""
+    total = DB_PATH.stat().st_size if DB_PATH.is_file() else 0
+    wal = Path(str(DB_PATH) + ".wal")
+    if wal.is_file():
+        total += wal.stat().st_size
+    return total
+
+
+def snapshot_path():
+    """File written by export_snapshot."""
+    return DB_PATH.with_name("bskuw-snapshot.duckdb")
+
+
 def export_snapshot():
     """Write a consistent copy of the open database and return that file.
 
@@ -131,7 +145,7 @@ def export_snapshot():
     and the copy still proceeds.
     """
     connection = get_connection()
-    snapshot = DB_PATH.with_name("bskuw-snapshot.duckdb")
+    snapshot = snapshot_path()
     with _LOCK:
         _rollback_if_open(connection)
         _checkpoint_if_free(connection)
@@ -153,15 +167,21 @@ def export_snapshot():
     return snapshot
 
 
-def replace_database(payload):
-    """Close the open database and open this uploaded DuckDB file instead."""
+def replace_database(payload, on_progress=None):
+    """Close the open database and open this uploaded DuckDB file instead.
+
+    on_progress(written, total) is called as the upload is written to disk.
+    """
     if not _is_duckdb_payload(payload):
         raise ValueError("This file is not a DuckDB database.")
     incoming = DB_PATH.with_name("bskuw-upload.duckdb")
+    total = len(payload)
     with _LOCK:
         _close_connection()
         _remove_database_files(incoming)
-        incoming.write_bytes(payload)
+        _write_payload(incoming, payload, on_progress)
+        if on_progress:
+            on_progress(total, total)
         probe = None
         try:
             probe = duckdb.connect(str(incoming))
@@ -183,6 +203,21 @@ def replace_database(payload):
             ) from exc
         _remove_database_files(Path(str(DB_PATH) + ".wal"))
         _CONNECTION = _open_database(DB_PATH)
+
+
+def _write_payload(path, payload, on_progress):
+    """Write an uploaded database in pieces so the caller can show progress."""
+    total = len(payload)
+    view = memoryview(payload)
+    chunk = 8 * 1024 * 1024
+    written = 0
+    with path.open("wb") as handle:
+        while written < total:
+            end = min(written + chunk, total)
+            handle.write(view[written:end])
+            written = end
+            if on_progress and written < total:
+                on_progress(written, total)
 
 
 def _rollback_if_open(connection):
@@ -450,6 +485,18 @@ def fetchall(sql, params=None):
 def fetch_dicts(sql, params=None):
     columns, rows = fetchall(sql, params)
     return [dict(zip(columns, row)) for row in rows]
+
+
+@contextmanager
+def scan(sql, params=None):
+    """Run a query and keep this connection free until the caller finishes reading it."""
+    connection = get_connection()
+    with _LOCK:
+        if params is None:
+            connection.execute(sql)
+        else:
+            connection.execute(sql, params)
+        yield connection
 
 
 def fetch_one(sql, params=None):

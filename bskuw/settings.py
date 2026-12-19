@@ -1,4 +1,4 @@
-"""MySQL credentials from Streamlit secrets."""
+"""Clear Data credentials from Streamlit secrets. The section name stays [mysql]."""
 
 
 class SecretsError(Exception):
@@ -13,13 +13,13 @@ def mysql_settings():
         mysql = st.secrets["mysql"]
     except Exception as exc:
         raise SecretsError(
-            "MySQL credentials are missing. Copy .streamlit/secrets.toml.example "
-            "to .streamlit/secrets.toml and set host, port, user, password, and database."
+            "Clear Data credentials are missing. Copy .streamlit/secrets.toml.example "
+            "to .streamlit/secrets.toml and set host, port, user, password, and database under [mysql]."
         ) from exc
 
     missing = [key for key in ("host", "user", "password") if not str(mysql.get(key, "")).strip()]
     if missing:
-        raise SecretsError("MySQL secrets are missing: " + ", ".join(missing))
+        raise SecretsError("Clear Data secrets are missing: " + ", ".join(missing))
 
     return {
         "host": str(mysql["host"]),

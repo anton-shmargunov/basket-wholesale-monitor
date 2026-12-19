@@ -7,7 +7,10 @@ import streamlit as st
 from bskuw import queries
 from bskuw.dates import describe_range
 from bskuw.db import get_connection
+from bskuw.auth import require_login
 from bskuw.ui import ensure_choice, ensure_subset, remember_widgets, restore_widgets, sale_date_controls
+
+require_login()
 
 DISPLAY_LIMIT = 5000
 TOTAL = "Total"
@@ -627,7 +630,7 @@ st.caption(
 if summary["unmatched_rows"]:
     unmatched = summary["unmatched_rows"]
     st.caption(
-        "{unmatched:,} {noun} {verb} no SKU attributes. Load the quant report or MySQL on the Data page to fill size, brand, and name.".format(
+        "{unmatched:,} {noun} {verb} no SKU attributes. Load the quant report or Clear Data on the Data page to fill size, brand, and name.".format(
             unmatched=unmatched,
             noun="row" if unmatched == 1 else "rows",
             verb="has" if unmatched == 1 else "have",

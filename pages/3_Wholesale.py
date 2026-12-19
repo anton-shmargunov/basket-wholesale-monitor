@@ -4,7 +4,10 @@ from bskuw import queries
 from bskuw.dates import describe_range
 from bskuw.db import get_connection
 from bskuw.ingest import WHOLESALE_LOCATION
+from bskuw.auth import require_login
 from bskuw.ui import ensure_choice, ensure_subset, remember_widgets, restore_widgets, sale_date_controls
+
+require_login()
 
 FILTER_KEYS = (
     "wholesale_week",
@@ -29,12 +32,12 @@ restore_widgets(FILTER_KEYS)
 st.title("Wholesale")
 st.caption(
     "A wholesale sale is one tire at {location}. "
-    "The count comes from the quant report. MySQL is not used for this.".format(location=WHOLESALE_LOCATION)
+    "The count comes from the loaded quant rows. Clear Data and the quant file both fill that table.".format(location=WHOLESALE_LOCATION)
 )
 
 loaded = queries.status()
 if loaded["wholesale_rows"] == 0:
-    st.warning("No wholesale sales are loaded. Load a quant report on the Data page.")
+    st.warning("No wholesale sales are loaded. Load a quant report or Clear Data on the Data page.")
 
 start, end = sale_date_controls("wholesale")
 st.caption(describe_range(start, end) + " Both bounds are inclusive.")
